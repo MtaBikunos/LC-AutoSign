@@ -90,7 +90,7 @@ def sign_in(access_token, retries=3, backoff=10):
             # 检查签到是否成功
             if not sign_result.get('success'):
                 message = sign_result.get('message', '未知错误')
-                if '已经签到' in message:
+                if '已经签到' in message or '已签到' in message:
                     print(f"ℹ️ [账号{mask_account(customer_code)}] 今日已签到")
                     return None  # 今日已签到，不返回消息
                 else:

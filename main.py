@@ -95,7 +95,7 @@ def sign_in(access_token, retries=3, backoff=10):
                     return None  # 今日已签到，不返回消息
                 else:
                     print(f"❌ [账号{mask_account(customer_code)}] 签到失败 - {message}")
-                    return None  # 签到失败，不返回消息
+                    return f"❌ 账号({mask_account(customer_code)})：签到失败 - {message}"
 
             # 解析签到数据
             data = sign_result.get('data', {})
@@ -119,8 +119,9 @@ def sign_in(access_token, retries=3, backoff=10):
                         print(f"🎉 [账号{mask_account(customer_code)}] 第七天签到成功")
                         return f"🎉 账号({mask_account(customer_code)})：第七天签到成功，当前金豆总数：{integral_voucher + 8}"
                     else:
-                        print(f"ℹ️ [账号{mask_account(customer_code)}] 第七天签到失败，无金豆获取")
-                        return None
+                        error_msg = seventh_result.get('message', '未知错误')
+                        print(f"⚠️ [账号{mask_account(customer_code)}] 第七天奖励领取失败 - {error_msg}")
+                        return f"⚠️ 账号({mask_account(customer_code)})：第七天奖励领取失败 - {error_msg}"
             else:
                 print(f"ℹ️ [账号{mask_account(customer_code)}] 今日已签到或签到失败")
                 return None
@@ -133,13 +134,13 @@ def sign_in(access_token, retries=3, backoff=10):
                 time.sleep(wait)
             else:
                 print(f"❌ [账号{mask_account(access_token)}] 已重试 {retries} 次，放弃")
-                return None
+                return f"❌ 账号({mask_account(access_token)})：请求失败，已重试 {retries} 次 - {str(e)}"
         except KeyError as e:
             print(f"❌ [账号{mask_account(access_token)}] 数据解析失败: 缺少键 {str(e)}")
-            return None
+            return f"❌ 账号({mask_account(access_token)})：数据解析失败，缺少键 {str(e)}"
         except Exception as e:
             print(f"❌ [账号{mask_account(access_token)}] 未知错误: {str(e)}")
-            return None
+            return f"❌ 账号({mask_account(access_token)})：未知错误 - {str(e)}"
 
 
 # ======== 主函数 ========
@@ -195,14 +196,14 @@ def main():
 
         group_results[send_key] = results
 
-    # 推送通知 - 只在有获取到金豆时才发送
+    # 推送通知 - 有成功获取金豆或失败信息时发送
     print("\n📬 开始检查是否需要发送通知...")
     notification_sent = False
 
     for send_key, results in group_results.items():
         if results:
             content = "\n\n".join(results)
-            print(f"📤 检测到有金豆获取，准备发送通知给 SendKey: {send_key[:5]}...")
+            print(f"📤 准备发送通知给 SendKey: {send_key[:5]}...")
 
             response = send_msg_by_server(send_key, "嘉立创签到汇总", content)
 
@@ -213,10 +214,10 @@ def main():
                 error_msg = response.get('message') if response else '网络异常或推送服务无响应'
                 print(f"❌ 通知发送失败！错误: {error_msg}")
         else:
-            print(f"⏭️ SendKey: {send_key[:5]}... 组内无金豆获取，跳过通知")
+            print(f"⏭️ SendKey: {send_key[:5]}... 组内无结果，跳过通知")
 
     if not notification_sent:
-        print("ℹ️ 所有账号均未获取到金豆，无通知发送")
+        print("ℹ️ 无通知需要发送")
 
 
 # ======== 程序入口 ========

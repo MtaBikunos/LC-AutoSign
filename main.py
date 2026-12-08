@@ -20,14 +20,8 @@ seventh_day_url = "https://m.jlc.com/api/activity/sign/receiveVoucher"
 # 周报接口
 integral_info_url = "https://m.jlc.com/api/activity/front/getCustomerIntegral"
 integral_record_url = "https://m.jlc.com/api/activity/front/getIntegralVoucherChangeRecord"
-spu_list_url = "https://m.jlc.com/api/activity/vop/querySpuPageList"
 
 BEIJING_TZ = timezone(timedelta(hours=8))
-BACKPACK_TARGET = 1650
-BACKPACK_CODES = {
-    "SPU8F4": "电脑双肩包",
-    "SPUJBZ": "多功能双肩包",
-}
 
 
 # ======== 工具函数 ========
@@ -94,30 +88,28 @@ def is_digest_time():
 
 def build_weekly_digest(access_token):
     headers = build_headers(access_token)
+    now_bj = datetime.now(BEIJING_TZ)
 
-    # 金豆余额与到期日
+    # 当前金豆
     response = requests.get(integral_info_url, headers=headers, timeout=15)
     response.raise_for_status()
-    info = response.json().get('data') or {}
-    balance = info.get('integralVoucher')
-    expire_time = info.get('expireTime')
+    balance = (response.json().get('data') or {}).get('integralVoucher')
 
-    # 最近 7 天签到天数
-    sign_days = 0
+    # 最近 7 天领取的金豆（签到 + 活动）
+    earned = 0
     try:
         response = requests.post(
             integral_record_url,
             headers=headers,
-            json={'pageNum': 1, 'pageSize': 20},
+            json={'pageNum': 1, 'pageSize': 50},
             timeout=15,
         )
         response.raise_for_status()
         records = (response.json().get('data') or {}).get('data') or []
-        now_bj = datetime.now(BEIJING_TZ)
         cutoff = (now_bj - timedelta(days=6)).date()
-        signed_dates = set()
         for record in records:
-            if not str(record.get('integralChangeType', '')).startswith('sign'):
+            amount = record.get('integralChangeNum') or 0
+            if amount <= 0:
                 continue
             created = record.get('createTime') or ''
             try:
@@ -125,54 +117,23 @@ def build_weekly_digest(access_token):
             except ValueError:
                 continue
             if created_at.date() >= cutoff:
-                signed_dates.add(created_at.date())
-        sign_days = len(signed_dates)
+                earned += amount
     except Exception as e:
-        print(f"⚠️ 周报签到记录获取失败: {str(e)}")
+        print(f"⚠️ 周报获取领取记录失败: {str(e)}")
+        earned = None
 
-    # 书包价格与库存
-    backpacks = {}
-    try:
-        page = 1
-        while page <= 9 and len(backpacks) < len(BACKPACK_CODES):
-            response = requests.post(
-                spu_list_url,
-                headers=headers,
-                json={'pageNum': page, 'pageSize': 20, 'classifyType': 1},
-                timeout=15,
-            )
-            response.raise_for_status()
-            payload = response.json().get('data') or {}
-            rows = payload.get('data') or []
-            for row in rows:
-                if row.get('spuCode') in BACKPACK_CODES:
-                    backpacks[row['spuCode']] = row
-            total = payload.get('totalRows') or 0
-            if page * 20 >= total:
-                break
-            page += 1
-    except Exception as e:
-        print(f"⚠️ 周报商品信息获取失败: {str(e)}")
+    def fmt(value):
+        if value is None:
+            return '未知'
+        if isinstance(value, (int, float)) and float(value).is_integer():
+            return str(int(value))
+        return str(value)
 
-    now_bj = datetime.now(BEIJING_TZ)
-    if isinstance(balance, (int, float)) and float(balance).is_integer():
-        balance_text = str(int(balance))
-    else:
-        balance_text = str(balance) if balance is not None else '未知'
     lines = [
         f"📊 金豆周报（{now_bj.month}月{now_bj.day}日）",
-        f"当前金豆：{balance_text}",
+        f"当前金豆：{fmt(balance)}",
+        f"本周已领：{fmt(earned)}",
     ]
-    if balance is not None:
-        lines.append(f"距离 {BACKPACK_TARGET} 金豆书包：还差 {max(0, BACKPACK_TARGET - int(balance))}")
-    lines.append(f"最近 7 天签到：{sign_days}/7 天")
-    for code, name in BACKPACK_CODES.items():
-        row = backpacks.get(code)
-        if row:
-            lines.append(f"🎒 {row.get('spuTitle', name)}：{row.get('price')} 金豆，库存 {row.get('inventory')}")
-    if expire_time:
-        lines.append(f"⚠️ 当前金豆 {expire_time} 到期清零，记得使用")
-    lines.append("—— 每周一自动播报")
     return "\n\n".join(lines)
 
 

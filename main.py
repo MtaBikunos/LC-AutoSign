@@ -5,6 +5,7 @@ import json
 import time
 import random
 import os
+from datetime import datetime, timezone, timedelta
 from requests.exceptions import RequestException
 from collections import defaultdict
 
@@ -15,6 +16,18 @@ SEND_KEY_LIST = os.getenv('SEND_KEY_LIST', '')
 url = 'https://m.jlc.com/api/activity/sign/signIn?source=3'
 gold_bean_url = "https://m.jlc.com/api/appPlatform/center/assets/selectPersonalAssetsInfo"
 seventh_day_url = "https://m.jlc.com/api/activity/sign/receiveVoucher"
+
+# 周报接口
+integral_info_url = "https://m.jlc.com/api/activity/front/getCustomerIntegral"
+integral_record_url = "https://m.jlc.com/api/activity/front/getIntegralVoucherChangeRecord"
+spu_list_url = "https://m.jlc.com/api/activity/vop/querySpuPageList"
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+BACKPACK_TARGET = 1650
+BACKPACK_CODES = {
+    "SPU8F4": "电脑双肩包",
+    "SPUJBZ": "多功能双肩包",
+}
 
 
 # ======== 工具函数 ========
@@ -60,6 +73,107 @@ def send_msg_by_server(send_key, title, content):
     except Exception as e:
         print(f"❌ 推送未知异常: {str(e)}")
         return None
+
+
+# ======== 每周金豆播报 ========
+
+def build_headers(access_token):
+    return {
+        'X-JLC-AccessToken': access_token,
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2_1 like Mac OS X) '
+                      'AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Html5Plus/1.0 (Immersed/20) JlcMobileApp',
+        'Content-Type': 'application/json',
+    }
+
+
+def is_digest_time():
+    """每周一北京时间 12:00 的运行发送周报（UTC 周一 4 点，容忍延迟到 8 点前）"""
+    now = datetime.now(timezone.utc)
+    return now.weekday() == 0 and 4 <= now.hour < 8
+
+
+def build_weekly_digest(access_token):
+    headers = build_headers(access_token)
+
+    # 金豆余额与到期日
+    response = requests.get(integral_info_url, headers=headers, timeout=15)
+    response.raise_for_status()
+    info = response.json().get('data') or {}
+    balance = info.get('integralVoucher')
+    expire_time = info.get('expireTime')
+
+    # 最近 7 天签到天数
+    sign_days = 0
+    try:
+        response = requests.post(
+            integral_record_url,
+            headers=headers,
+            json={'pageNum': 1, 'pageSize': 20},
+            timeout=15,
+        )
+        response.raise_for_status()
+        records = (response.json().get('data') or {}).get('data') or []
+        now_bj = datetime.now(BEIJING_TZ)
+        cutoff = (now_bj - timedelta(days=6)).date()
+        signed_dates = set()
+        for record in records:
+            if not str(record.get('integralChangeType', '')).startswith('sign'):
+                continue
+            created = record.get('createTime') or ''
+            try:
+                created_at = datetime.fromisoformat(created.replace('Z', '+00:00')).astimezone(BEIJING_TZ)
+            except ValueError:
+                continue
+            if created_at.date() >= cutoff:
+                signed_dates.add(created_at.date())
+        sign_days = len(signed_dates)
+    except Exception as e:
+        print(f"⚠️ 周报签到记录获取失败: {str(e)}")
+
+    # 书包价格与库存
+    backpacks = {}
+    try:
+        page = 1
+        while page <= 9 and len(backpacks) < len(BACKPACK_CODES):
+            response = requests.post(
+                spu_list_url,
+                headers=headers,
+                json={'pageNum': page, 'pageSize': 20, 'classifyType': 1},
+                timeout=15,
+            )
+            response.raise_for_status()
+            payload = response.json().get('data') or {}
+            rows = payload.get('data') or []
+            for row in rows:
+                if row.get('spuCode') in BACKPACK_CODES:
+                    backpacks[row['spuCode']] = row
+            total = payload.get('totalRows') or 0
+            if page * 20 >= total:
+                break
+            page += 1
+    except Exception as e:
+        print(f"⚠️ 周报商品信息获取失败: {str(e)}")
+
+    now_bj = datetime.now(BEIJING_TZ)
+    if isinstance(balance, (int, float)) and float(balance).is_integer():
+        balance_text = str(int(balance))
+    else:
+        balance_text = str(balance) if balance is not None else '未知'
+    lines = [
+        f"📊 金豆周报（{now_bj.month}月{now_bj.day}日）",
+        f"当前金豆：{balance_text}",
+    ]
+    if balance is not None:
+        lines.append(f"距离 {BACKPACK_TARGET} 金豆书包：还差 {max(0, BACKPACK_TARGET - int(balance))}")
+    lines.append(f"最近 7 天签到：{sign_days}/7 天")
+    for code, name in BACKPACK_CODES.items():
+        row = backpacks.get(code)
+        if row:
+            lines.append(f"🎒 {row.get('spuTitle', name)}：{row.get('price')} 金豆，库存 {row.get('inventory')}")
+    if expire_time:
+        lines.append(f"⚠️ 当前金豆 {expire_time} 到期清零，记得使用")
+    lines.append("—— 每周一自动播报")
+    return "\n\n".join(lines)
 
 
 # ======== 单个账号签到逻辑 ========
@@ -195,6 +309,22 @@ def main():
                 time.sleep(wait_time)
 
         group_results[send_key] = results
+
+    # 每周一金豆周报
+    if is_digest_time():
+        print("\n🗓️ 周一金豆周报时间，开始生成...")
+        for send_key, tokens in task_groups.items():
+            if not tokens:
+                continue
+            try:
+                digest = build_weekly_digest(tokens[0])
+                response = send_msg_by_server(send_key, "嘉立创金豆周报", digest)
+                if response and response.get('code') == 0:
+                    print("✅ 金豆周报发送成功")
+                else:
+                    print("❌ 金豆周报发送失败")
+            except Exception as e:
+                print(f"❌ 金豆周报生成失败: {str(e)}")
 
     # 推送通知 - 有成功获取金豆或失败信息时发送
     print("\n📬 开始检查是否需要发送通知...")

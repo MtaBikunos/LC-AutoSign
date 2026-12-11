@@ -16,13 +16,15 @@ SEND_KEY_LIST = os.getenv('SEND_KEY_LIST', '')
 url = 'https://m.jlc.com/api/activity/sign/signIn?source=3'
 gold_bean_url = "https://m.jlc.com/api/appPlatform/center/assets/selectPersonalAssetsInfo"
 seventh_day_url = "https://m.jlc.com/api/activity/sign/receiveVoucher"
+integral_record_url = "https://m.jlc.com/api/activity/front/getIntegralVoucherChangeRecord"
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 
 
-def is_push_window():
-    """每天北京时间 12:00 后执行签到并推送；12:00 前静默跳过，避免半夜消息"""
-    return datetime.now(BEIJING_TZ).hour >= 12
+def is_noon_window():
+    """北京时间 12:00-12:19 的运行推送每日签到消息"""
+    now = datetime.now(BEIJING_TZ)
+    return now.hour == 12 and now.minute < 20
 
 
 # ======== 工具函数 ========
@@ -70,14 +72,70 @@ def send_msg_by_server(send_key, title, content):
         return None
 
 
-# ======== 单个账号签到逻辑 ========
+# ======== 每日签到汇总 ========
 
-def sign_in(access_token, retries=3, backoff=10):
-    headers = {
+def build_headers(access_token):
+    return {
         'X-JLC-AccessToken': access_token,
         'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2_1 like Mac OS X) '
                       'AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Html5Plus/1.0 (Immersed/20) JlcMobileApp',
     }
+
+
+def build_daily_summary(access_token):
+    """中午推送用：账号今天已签到，汇总当前金豆和今日已领"""
+    headers = build_headers(access_token)
+    try:
+        response = requests.get(gold_bean_url, headers=headers, timeout=15)
+        response.raise_for_status()
+        data = response.json().get('data') or {}
+        customer_code = data.get('customerCode')
+        balance = data.get('integralVoucher')
+
+        earned = 0
+        try:
+            response = requests.post(
+                integral_record_url,
+                headers=headers,
+                json={'pageNum': 1, 'pageSize': 50},
+                timeout=15,
+            )
+            response.raise_for_status()
+            records = (response.json().get('data') or {}).get('data') or []
+            today = datetime.now(BEIJING_TZ).date()
+            for record in records:
+                amount = record.get('integralChangeNum') or 0
+                if amount <= 0:
+                    continue
+                created = record.get('createTime') or ''
+                try:
+                    created_at = datetime.fromisoformat(created.replace('Z', '+00:00')).astimezone(BEIJING_TZ)
+                except ValueError:
+                    continue
+                if created_at.date() == today:
+                    earned += amount
+        except Exception as e:
+            print(f"⚠️ 获取今日金豆明细失败: {str(e)}")
+            earned = None
+
+        def fmt(value):
+            if value is None:
+                return '未知'
+            if isinstance(value, (int, float)) and float(value).is_integer():
+                return str(int(value))
+            return str(value)
+
+        account = mask_account(customer_code) if customer_code else '账号'
+        return f"✅ 账号({account})：今日已签到，当前金豆：{fmt(balance)}，今日已领：{fmt(earned)}"
+    except Exception as e:
+        print(f"❌ 获取签到汇总失败: {str(e)}")
+        return f"❌ 账号：获取签到汇总失败 - {str(e)}"
+
+
+# ======== 单个账号签到逻辑 ========
+
+def sign_in(access_token, retries=3, backoff=10):
+    headers = build_headers(access_token)
 
     for attempt in range(1, retries + 1):
         try:
@@ -172,10 +230,8 @@ def main():
     AccessTokenList = AccessTokenList[:min_length]
     SendKeyList = SendKeyList[:min_length]
 
-    # 只在每天北京时间 12:00 后签到并推送（18:00 的运行作为补签兜底）
-    if not is_push_window():
-        print(f"ℹ️ 北京时间 {datetime.now(BEIJING_TZ):%H:%M}，未到 12 点，跳过本次运行")
-        return
+    # 任何时间都执行签到；只有中午窗口才推送成功消息，失败消息随时推送
+    noon = is_noon_window()
 
     print(f"🔧 共发现 {min_length} 个账号需要签到")
 
@@ -200,12 +256,20 @@ def main():
             result = sign_in(token)
             if result is not None:
                 results.append(result)
+            elif noon:
+                summary = build_daily_summary(token)
+                if summary:
+                    results.append(summary)
 
             # 如果不是最后一个账号，则等待随机时间
             if i < len(tokens) - 1:
                 wait_time = random.randint(5, 15)
                 print(f"⏳ 等待 {wait_time} 秒后处理下一个账号...")
                 time.sleep(wait_time)
+
+        # 中午前只推送失败信息，签到成功的消息留到中午汇总
+        if datetime.now(BEIJING_TZ).hour < 12:
+            results = [r for r in results if r.startswith(('❌', '⚠️'))]
 
         group_results[send_key] = results
 

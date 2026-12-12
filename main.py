@@ -230,8 +230,9 @@ def main():
     AccessTokenList = AccessTokenList[:min_length]
     SendKeyList = SendKeyList[:min_length]
 
-    # 任何时间都执行签到；只有中午窗口才推送成功消息，失败消息随时推送
+    # 任何时间都执行签到；失败随时推送，成功消息只在中午或手动/电脑触发时推送
     noon = is_noon_window()
+    is_manual_trigger = os.getenv('GITHUB_EVENT_NAME', '') == 'workflow_dispatch'
 
     print(f"🔧 共发现 {min_length} 个账号需要签到")
 
@@ -256,7 +257,7 @@ def main():
             result = sign_in(token)
             if result is not None:
                 results.append(result)
-            elif noon:
+            elif noon or is_manual_trigger:
                 summary = build_daily_summary(token)
                 if summary:
                     results.append(summary)
@@ -267,8 +268,8 @@ def main():
                 print(f"⏳ 等待 {wait_time} 秒后处理下一个账号...")
                 time.sleep(wait_time)
 
-        # 中午前只推送失败信息，签到成功的消息留到中午汇总
-        if datetime.now(BEIJING_TZ).hour < 12:
+        # 中午前只推送失败信息；手动/电脑触发的运行不受此限制（补跑也补发汇总）
+        if datetime.now(BEIJING_TZ).hour < 12 and not is_manual_trigger:
             results = [r for r in results if r.startswith(('❌', '⚠️'))]
 
         group_results[send_key] = results
